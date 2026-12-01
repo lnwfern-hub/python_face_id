@@ -26,8 +26,9 @@ RUN python -c "from insightface.app import FaceAnalysis; FaceAnalysis(name='buff
 
 COPY app ./app
 COPY static ./static
-COPY start.sh .
-RUN chmod +x start.sh && mkdir -p data models certs
+RUN mkdir -p data models certs
 
 EXPOSE 8000
-CMD ["./start.sh"]
+# มี cert.pem/key.pem ใน /app/certs -> รันแบบ https, ไม่มี -> http
+# workers ต้องเป็น 1 เพราะ challenge เก็บใน memory
+CMD ["sh", "-c", "if [ -f \"$SSL_CERTFILE\" ] && [ -f \"$SSL_KEYFILE\" ]; then echo 'starting with HTTPS'; exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --ssl-certfile \"$SSL_CERTFILE\" --ssl-keyfile \"$SSL_KEYFILE\"; else echo 'starting with HTTP'; exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1; fi"]
