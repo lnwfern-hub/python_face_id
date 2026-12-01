@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ลงทะเบียนใบหน้า</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ink: #17232F; --muted: #5B6B78; --line: #D5DDE2; --surface: #FFFFFF; --page: #EEF2F4;
+    --go: #0E8F7E; --wait: #B7791F; --stop: #C2410C; color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #E6EDF1; --muted: #9AABB7; --line: #2C3A46; --surface: #16212B; --page: #0F171E;
+            --go: #2BB5A1; --wait: #E0A43A; --stop: #F07045; color-scheme: dark; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--page); color: var(--ink);
+         font: 400 16px/1.6 "IBM Plex Sans Thai", "Sarabun", system-ui, sans-serif;
+         display: grid; place-items: center; padding: 24px 16px; }
+  main { width: min(460px, 100%); background: var(--surface); border: 1px solid var(--line);
+         border-radius: 20px; padding: 24px; }
+  h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 16px; }
+  .viewer { position: relative; aspect-ratio: 4/3; border-radius: 14px; overflow: hidden; background: #000; }
+  .viewer video, .viewer canvas { position: absolute; inset: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+  .viewer video { object-fit: fill; }
+  .hold { height: 4px; background: var(--line); border-radius: 2px; margin: 10px 0 0; overflow: hidden; }
+  .hold > div { height: 100%; width: 0; background: var(--go); }
+  #prompt { font-size: 1.3rem; font-weight: 600; text-align: center; margin: 12px 0 2px; min-height: 1.6em; }
+  #hint { text-align: center; color: var(--muted); font-size: .95rem; margin: 0 0 12px; min-height: 1.6em; }
+  .thumbs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 0 0 16px; }
+  .thumb { aspect-ratio: 3/4; border: 1px dashed var(--line); border-radius: 8px; overflow: hidden; position: relative;
+           font-size: .72rem; color: var(--muted); display: grid; place-items: center; text-align: center; padding: 2px; }
+  .thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  .thumb.current { border: 2px solid var(--ink); color: var(--ink); }
+  label { display: block; font-size: .9rem; color: var(--muted); margin-bottom: 4px; }
+  .row { display: flex; gap: 8px; }
+  input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: transparent;
+          border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  button { font: inherit; font-weight: 500; border: 0; border-radius: 10px; padding: 10px 18px;
+           background: var(--ink); color: var(--surface); cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 3px solid var(--go); outline-offset: 2px; }
+  #msg { margin: 12px 0 0; font-size: .95rem; color: var(--muted); white-space: pre-line; min-height: 1.6em; }
+  #msg.ok { color: var(--go); } #msg.err { color: var(--stop); }
+  a { color: var(--go); }
+</style>
+</head>
+<body>
+<main>
+  <h1>ลงทะเบียนใบหน้า</h1>
+  <div class="viewer" id="viewer">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div class="hold"><div id="holdBar"></div></div>
+  <p id="prompt" aria-live="polite">กำลังเปิดกล้อง</p>
+  <p id="hint"></p>
+  <div class="thumbs" id="thumbs"></div>
+  <label for="emp">รหัสพนักงาน</label>
+  <div class="row">
+    <input id="emp" autocomplete="off">
+    <button id="start" disabled>เริ่มลงทะเบียน</button>
+  </div>
+  <p id="msg" role="status"></p>
+  <p style="font-size:.9rem;margin:8px 0 0"><a href="/">ไปหน้าลงเวลา</a></p>
+</main>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const API = "";
+const HOLD_MS = 400;        // ท่าถูกแล้วค้างไว้เท่านี้ ถ่ายอัตโนมัติ
+// ratio = ตำแหน่งจมูกระหว่างแก้มในภาพดิบ, 0.5 = หน้าตรง
+// ผู้ใช้หันไปทางซ้ายของตัวเอง -> ratio มากขึ้น
+const SHOTS = [
+  { key: "front", label: "หน้าตรง",  ok: r => r >= 0.38 && r <= 0.62 },
+  { key: "left",  label: "หันซ้าย",  ok: r => r >= 0.58 && r <= 0.80, more: "หันซ้ายอีกนิด", less: "หันกลับมานิดหนึ่ง" },
+  { key: "right", label: "หันขวา",   ok: r => r <= 0.42 && r >= 0.20, more: "หันขวาอีกนิด", less: "หันกลับมานิดหนึ่ง" },
+  { key: "front", label: "หน้าตรง",  ok: r => r >= 0.38 && r <= 0.62 },
+  { key: "front", label: "หน้าตรง",  ok: r => r >= 0.38 && r <= 0.62 },
+];
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), overlay = $("overlay"), ctx = overlay.getContext("2d");
+const viewer = $("viewer"), holdBar = $("holdBar");
+const promptEl = $("prompt"), hintEl = $("hint"), thumbsEl = $("thumbs"), msg = $("msg");
+const empEl = $("emp"), startBtn = $("start");
+const grabCanvas = document.createElement("canvas");
+
+let landmarker, active = false, busy = false, uploading = false, shots = [], holdStart = 0, lastTs = 0;
+
+function setMsg(t, cls = "") { msg.textContent = t; msg.className = cls; }
+const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function renderThumbs() {
+  thumbsEl.innerHTML = SHOTS.map((s, i) => {
+    const shot = shots[i];
+    const cls = active && i === shots.length ? "thumb current" : "thumb";
+    return shot ? `<div class="${cls}"><img src="${shot.url}" alt="${s.label}"></div>`
+                : `<div class="${cls}">${s.label}</div>`;
+  }).join("");
+}
+
+function analyze(res) {
+  if (!res.faceLandmarks?.length) return { faces: 0 };
+  const lm = res.faceLandmarks[0];
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (const p of lm) { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); }
+  const a = lm[234].x, b = lm[454].x, l = Math.min(a, b), r = Math.max(a, b);
+  const bs = Object.fromEntries(res.faceBlendshapes[0].categories.map(c => [c.categoryName, c.score]));
+  return {
+    faces: res.faceLandmarks.length, box: [x0, y0, x1, y1], width: x1 - x0,
+    ratio: (lm[1].x - l) / (r - l),
+    eyesClosed: Math.max(bs.eyeBlinkLeft ?? 0, bs.eyeBlinkRight ?? 0) > 0.6,
+  };
+}
+
+// กรอบวงรีกลางภาพ (หน่วย pixel ของ overlay)
+function guide() {
+  const H = overlay.height, W = overlay.width;
+  return { cx: W / 2, cy: H * 0.48, rx: H * 0.27, ry: H * 0.38 };
+}
+
+function frameProblem(p) {
+  const g = guide(), W = overlay.width, H = overlay.height;
+  const [x0, y0, x1, y1] = p.box;
+  const cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H;
+  const fh = (y1 - y0) * H;
+  const dx = (cx - g.cx) / g.rx, dy = (cy - g.cy) / g.ry;
+  if (fh < g.ry * 2 * 0.60) return "ขยับเข้าใกล้กล้องอีกนิด";
+  if (fh > g.ry * 2 * 1.02) return "ถอยห่างจากกล้องอีกนิด";
+  if (dx * dx + dy * dy > 0.12) return "ขยับหน้าให้อยู่กลางกรอบ";
+  return "";
+}
+
+function problemFor(p, target) {
+  if (p.faces === 0) return "วางหน้าให้อยู่ในกรอบ";
+  if (p.faces > 1) return "ให้มีใบหน้าเดียวในกล้อง";
+  const fp = frameProblem(p);
+  if (fp) return fp;
+  if (p.eyesClosed) return "ลืมตา";
+  if (!target || target.ok(p.ratio)) return "";
+  if (target.key === "front") return p.ratio < 0.5 ? "หันซ้ายนิดหนึ่ง ให้หน้าตรง" : "หันขวานิดหนึ่ง ให้หน้าตรง";
+  const notEnough = target.key === "left" ? p.ratio < 0.58 : p.ratio > 0.42;
+  return notEnough ? target.more : target.less;
+}
+
+function drawGuide(color) {
+  const g = guide(), W = overlay.width, H = overlay.height;
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,0.5)";              // ทำมืดนอกกรอบ
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.beginPath(); ctx.ellipse(g.cx, g.cy, g.rx, g.ry, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = color; ctx.lineWidth = Math.max(4, W / 160);
+  ctx.beginPath(); ctx.ellipse(g.cx, g.cy, g.rx, g.ry, 0, 0, Math.PI * 2); ctx.stroke();
+}
+
+function grab() {
+  const w = 640, h = Math.round(w * video.videoHeight / video.videoWidth);
+  grabCanvas.width = w; grabCanvas.height = h;
+  grabCanvas.getContext("2d").drawImage(video, 0, 0, w, h);
+  return new Promise(r => grabCanvas.toBlob(r, "image/jpeg", 0.9));
+}
+
+async function capture() {
+  busy = true;
+  const blob = await grab();
+  shots.push({ blob, url: URL.createObjectURL(blob) });
+  renderThumbs();
+  holdStart = 0; holdBar.style.width = "0";
+  if (shots.length >= SHOTS.length) { active = false; upload(); }
+  await new Promise(r => setTimeout(r, 400));
+  busy = false;
+}
+
+function loop(now) {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  if (video.readyState < 2 || now <= lastTs) return requestAnimationFrame(loop);
+  lastTs = now;
+  let p;
+  try { p = analyze(landmarker.detectForVideo(video, now)); }
+  catch (e) { console.error(e); setMsg(`ตรวจหน้าไม่ได้: ${e.message}`, "err"); return requestAnimationFrame(loop); }
+
+  const target = active ? SHOTS[shots.length] : null;
+  const problem = problemFor(p, target);
+  drawGuide(problem ? (p.faces ? css("--wait") : "rgba(255,255,255,0.85)") : css("--go"));
+
+  if (active && target) {
+    promptEl.textContent = target.label;
+    hintEl.textContent = problem || "ค้างไว้";
+    if (!problem && !busy) {
+      holdStart ||= now;
+      const t = Math.min(1, (now - holdStart) / HOLD_MS);
+      holdBar.style.width = `${t * 100}%`;
+      if (t >= 1) capture();
+    } else if (!busy) { holdStart = 0; holdBar.style.width = "0"; }
+  } else if (!uploading && !shots.length) {
+    promptEl.textContent = "กรอกรหัสแล้วกดเริ่ม";
+    hintEl.textContent = problem;
+  }
+  requestAnimationFrame(loop);
+}
+
+function start() {
+  if (!empEl.value.trim()) { setMsg("กรอกรหัสพนักงานก่อน", "err"); empEl.focus(); return; }
+  shots.forEach(s => URL.revokeObjectURL(s.url));
+  shots = []; holdStart = 0; setMsg("");
+  startBtn.disabled = true; active = true; renderThumbs();
+}
+
+async function upload() {
+  uploading = true;
+  promptEl.textContent = "กำลังบันทึก"; hintEl.textContent = "";
+  const fd = new FormData();
+  fd.append("employee_id", empEl.value.trim());
+  shots.forEach((s, i) => fd.append("images", s.blob, `enroll_${i}_${SHOTS[i].key}.jpg`));
+  try {
+    const r = await fetch(`${API}/api/enroll`, { method: "POST", body: fd });
+    const d = await r.json();
+    if (!r.ok) {
+      const det = d.detail;
+      throw new Error(typeof det === "string" ? det
+        : `${det.message}\n` + (det.rejected || []).map(x => `${SHOTS[x.index]?.label}: ${x.reason}`).join("\n"));
+    }
+    promptEl.textContent = "ลงทะเบียนแล้ว";
+    const lines = [`บันทึกใบหน้า ${d.employee_id} แล้ว (${d.templates_added} ภาพ)`];
+    d.rejected.forEach(x => lines.push(`ไม่ได้ใช้ภาพ${SHOTS[x.index]?.label}: ${x.reason}`));
+    // ใช้ค่า yaw ของภาพหันซ้ายบอกค่า YAW_LEFT_SIGN ที่ถูก
+    const left = (d.poses || []).find(x => x.index === 1);
+    if (left && Math.abs(left.yaw) >= 8) {
+      lines.push(`yaw ตอนหันซ้าย = ${left.yaw}° → ตั้ง YAW_LEFT_SIGN=${left.yaw > 0 ? 1 : -1} ใน .env`);
+    }
+    setMsg(lines.join("\n"), "ok");
+  } catch (e) {
+    promptEl.textContent = "ลงทะเบียนไม่สำเร็จ";
+    setMsg(`${e.message}\nกดเริ่มลงทะเบียนเพื่อลองใหม่`, "err");
+  }
+  uploading = false; startBtn.disabled = false;
+}
+
+startBtn.addEventListener("click", start);
+empEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && !startBtn.disabled) start(); });
+
+(async () => {
+  renderThumbs();
+  try {
+    const fileset = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate: "CPU",
+      },
+      runningMode: "VIDEO", numFaces: 2, outputFaceBlendshapes: true,
+      minFaceDetectionConfidence: 0.3, minFacePresenceConfidence: 0.3, minTrackingConfidence: 0.3,
+    });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, facingMode: "user" }, audio: false });
+    await video.play();
+    viewer.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+    overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+    startBtn.disabled = false;
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    promptEl.textContent = "";
+    setMsg("เปิดกล้องไม่ได้: อนุญาตการใช้กล้องในเบราว์เซอร์แล้วโหลดหน้าใหม่", "err");
+  }
+})();
+</script>
+</body>
+</html>

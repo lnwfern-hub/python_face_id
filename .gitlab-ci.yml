@@ -1,0 +1,90 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  IMAGE_NAME: "sitgps-face-id"
+  CONTAINER_NAME: "sitgps-face-id"
+  APP_PORT: "8000"                  # port บนเครื่องปลายทาง (ใน container คือ 8000)
+  APP_DIR: "/opt/sitgps-face-id"    # โฟลเดอร์บนเครื่องปลายทาง: .env, data/, models/, certs/
+  # API version ของ Docker daemon บนเครื่องปลายทาง (Engine 24 = 1.43)
+  REMOTE_DOCKER_API: "1.43"
+
+build-docker:
+  stage: build
+  image: docker:cli
+  script:
+    - docker build -t "$IMAGE_NAME:$CI_COMMIT_SHORT_SHA" .
+  only:
+    - main
+
+deploy-face-id:
+  stage: deploy
+  image: docker:cli
+  before_script:
+    - apk add --no-cache openssh-client sshpass
+  script:
+    - |
+      set -eu
+      set -o pipefail
+
+      # Check Variables
+      for v in DEPLOY_HOST DEPLOY_PORT DEPLOY_USER DEPLOY_PASSWORD; do
+        eval "[ -n \"\${$v:-}\" ]" || { echo "$v missing"; exit 1; }
+      done
+
+      export SSHPASS="$DEPLOY_PASSWORD"
+      SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o PreferredAuthentications=password -o PubkeyAuthentication=no -p $DEPLOY_PORT"
+      REMOTE="$DEPLOY_USER@$DEPLOY_HOST"
+      IMAGE="$IMAGE_NAME:$CI_COMMIT_SHORT_SHA"
+      RDOCKER="DOCKER_API_VERSION=$REMOTE_DOCKER_API docker"
+
+      # SSH Login & Check Docker
+      echo "Checking remote Docker..."
+      $SSH "$REMOTE" "$RDOCKER version"
+
+      # เครื่องปลายทางต้องมี .env (FACE_ENC_KEY) ที่วางไว้เอง ห้ามอยู่ใน git
+      echo "Checking $APP_DIR ..."
+      $SSH "$REMOTE" "
+        set -e
+        mkdir -p $APP_DIR/data $APP_DIR/models $APP_DIR/certs
+        test -f $APP_DIR/.env || { echo '$APP_DIR/.env not found: create it with FACE_ENC_KEY first'; exit 1; }
+      "
+
+      # Transfer Docker Image (ใหญ่ราว 1-1.5 GB เพราะมี model InsightFace อยู่ใน image)
+      echo "Transferring image $IMAGE ..."
+      docker save "$IMAGE" | gzip | $SSH "$REMOTE" "gunzip | $RDOCKER load"
+
+      # Deploy
+      echo "Deploying..."
+      $SSH "$REMOTE" "
+        set -e
+        $RDOCKER rm -f $CONTAINER_NAME 2>/dev/null || true
+        $RDOCKER run -d --name $CONTAINER_NAME --restart always \
+          -p $APP_PORT:8000 \
+          --env-file $APP_DIR/.env \
+          -e USE_GPU=0 \
+          -e DB_PATH=/app/data/hrms_face.db \
+          -e SNAPSHOT_DIR=/app/data/snapshots \
+          -e ANTISPOOF_MODEL=/app/models/minifasnet.onnx \
+          -e SSL_CERTFILE=/app/certs/cert.pem \
+          -e SSL_KEYFILE=/app/certs/key.pem \
+          -v $APP_DIR/data:/app/data \
+          -v $APP_DIR/models:/app/models \
+          -v $APP_DIR/certs:/app/certs:ro \
+          $IMAGE
+        $RDOCKER image prune -f
+        sleep 15
+        $RDOCKER ps --filter name=$CONTAINER_NAME
+        $RDOCKER logs --tail 20 $CONTAINER_NAME
+      "
+
+      # Cleanup image on CI host
+      echo "Cleaning image on CI host..."
+      docker rmi "$IMAGE" || true
+
+      echo "Deployment completed!"
+  when: manual
+  only:
+    - main

@@ -1,0 +1,21 @@
+# ใช้บน server: ดึง image ที่ GitLab build ไว้ ไม่ต้อง build เอง
+# REGISTRY_IMAGE ตั้งใน .env เช่น REGISTRY_IMAGE=gitlab.example.com:5050/group/hrms-face
+services:
+  hrms-face:
+    image: ${REGISTRY_IMAGE}:${IMAGE_TAG:-latest}
+    container_name: hrms-face
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      USE_GPU: "0"
+      DB_PATH: /app/data/hrms_face.db
+      SNAPSHOT_DIR: /app/data/snapshots
+      ANTISPOOF_MODEL: /app/models/minifasnet.onnx
+      SSL_CERTFILE: /app/certs/cert.pem
+      SSL_KEYFILE: /app/certs/key.pem
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+      - ./certs:/app/certs:ro

@@ -1,0 +1,11 @@
+# ห้าม commit: มีคีย์เข้ารหัส / ข้อมูลใบหน้าพนักงาน / certificate
+.env
+data/
+certs/
+*.pem
+enroll/
+models/*.onnx
+
+__pycache__/
+*.pyc
+.DS_Store

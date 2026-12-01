@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ลงเวลาด้วยใบหน้า</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ink: #17232F; --muted: #5B6B78; --line: #D5DDE2; --surface: #FFFFFF; --page: #EEF2F4;
+    --go: #0E8F7E; --wait: #B7791F; --stop: #C2410C;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #E6EDF1; --muted: #9AABB7; --line: #2C3A46; --surface: #16212B; --page: #0F171E;
+            --go: #2BB5A1; --wait: #E0A43A; --stop: #F07045; color-scheme: dark; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--page); color: var(--ink);
+         font: 400 16px/1.6 "IBM Plex Sans Thai", "Sarabun", system-ui, sans-serif;
+         display: grid; place-items: center; padding: 24px 16px; }
+  main { width: min(420px, 100%); background: var(--surface); border: 1px solid var(--line);
+         border-radius: 20px; padding: 24px; }
+  h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 16px; }
+  .viewer { position: relative; aspect-ratio: 4/3; border-radius: 14px; overflow: hidden;
+            background: #000; margin: 0 0 16px; }
+  .viewer video, .viewer canvas { position: absolute; inset: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+  .viewer video { object-fit: fill; }
+  #prompt { font-size: 1.4rem; font-weight: 600; text-align: center; min-height: 2.4em; margin: 0 0 12px; }
+  ol { list-style: none; display: flex; gap: 8px; padding: 0; margin: 0 0 20px; justify-content: center; }
+  ol li { font-size: .85rem; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 12px; }
+  ol li.active { color: var(--ink); border-color: var(--ink); }
+  ol li.done { color: var(--go); border-color: var(--go); }
+  label { display: block; font-size: .9rem; color: var(--muted); margin-bottom: 4px; }
+  .row { display: flex; gap: 8px; }
+  input { flex: 1; font: inherit; color: var(--ink); background: transparent; border: 1px solid var(--line);
+          border-radius: 10px; padding: 10px 12px; min-width: 0; }
+  button { font: inherit; font-weight: 500; border: 0; border-radius: 10px; padding: 10px 18px;
+           background: var(--ink); color: var(--surface); cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 3px solid var(--go); outline-offset: 2px; }
+  #msg { margin: 12px 0 0; font-size: .95rem; color: var(--muted); min-height: 1.6em; }
+  #msg.ok { color: var(--go); } #msg.err { color: var(--stop); }
+</style>
+</head>
+<body>
+<main>
+  <h1>ลงเวลาด้วยใบหน้า</h1>
+  <div class="viewer" id="viewer"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+  <p id="prompt" aria-live="polite">กรอกรหัสพนักงานเพื่อเริ่ม</p>
+  <ol id="steps"></ol>
+  <label for="emp">รหัสพนักงาน</label>
+  <div class="row">
+    <input id="emp" autocomplete="off" inputmode="text">
+    <button id="start" disabled>เริ่มลงเวลา</button>
+  </div>
+  <p id="msg" role="status"></p>
+</main>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const API = "";                      // ถ้า API อยู่คนละ origin ให้ใส่ URL ที่นี่
+const CAPTURE_MS = 150;              // ~6.6 fps
+const MAX_FRAMES = 75;               // ต้อง <= MAX_FRAMES ฝั่ง server
+const FRONT_FRAMES = 8;              // โหมดหน้าตรง: เก็บกี่เฟรมแล้วส่ง
+const LABEL = { blink: "กะพริบตา", turn_left: "หันซ้าย", turn_right: "หันขวา" };
+const REASON = {
+  face_mismatch: "ใบหน้าไม่ตรงกับข้อมูลพนักงาน",
+  spoof_suspected: "ตรวจพบภาพที่อาจไม่ใช่ใบหน้าจริง",
+  multiple_faces: "พบมากกว่าหนึ่งใบหน้าในกล้อง",
+  no_frontal_face: "ไม่เห็นใบหน้าตรง ลองมองกล้องให้นานขึ้น",
+  face_not_visible_enough: "เห็นใบหน้าไม่ชัด ลองขยับเข้าใกล้หรือหาที่แสงดีขึ้น",
+  identity_changed_during_challenge: "ใบหน้าเปลี่ยนระหว่างการตรวจ",
+};
+
+const $ = (id) => document.getElementById(id);
+const video = $("video"), viewer = $("viewer"), promptEl = $("prompt"), stepsEl = $("steps");
+const empEl = $("emp"), startBtn = $("start"), msg = $("msg");
+const canvas = document.createElement("canvas");
+const overlay = $("overlay"), octx = overlay.getContext("2d");
+
+let landmarker, running = false, pose = { faces: 0 }, lastTs = 0;
+const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+// ---------- กรอบวงรี
+function guide() {
+  const H = overlay.height, W = overlay.width;
+  return { cx: W / 2, cy: H * 0.48, rx: H * 0.27, ry: H * 0.38 };
+}
+
+function frameProblem(p) {
+  if (!p.box) return "วางหน้าให้อยู่ในกรอบ";
+  const g = guide(), W = overlay.width, H = overlay.height;
+  const [x0, y0, x1, y1] = p.box;
+  const cx = (x0 + x1) / 2 * W, cy = (y0 + y1) / 2 * H, fh = (y1 - y0) * H;
+  const dx = (cx - g.cx) / g.rx, dy = (cy - g.cy) / g.ry;
+  if (fh < g.ry * 2 * 0.60) return "ขยับเข้าใกล้กล้องอีกนิด";
+  if (fh > g.ry * 2 * 1.02) return "ถอยห่างจากกล้องอีกนิด";
+  if (dx * dx + dy * dy > 0.12) return "ขยับหน้าให้อยู่กลางกรอบ";
+  return "";
+}
+
+function drawGuide(color) {
+  const g = guide(), W = overlay.width, H = overlay.height;
+  octx.clearRect(0, 0, W, H);
+  octx.save();
+  octx.fillStyle = "rgba(0,0,0,0.5)";
+  octx.fillRect(0, 0, W, H);
+  octx.globalCompositeOperation = "destination-out";
+  octx.beginPath(); octx.ellipse(g.cx, g.cy, g.rx, g.ry, 0, 0, Math.PI * 2); octx.fill();
+  octx.restore();
+  octx.strokeStyle = color; octx.lineWidth = Math.max(4, W / 160);
+  octx.beginPath(); octx.ellipse(g.cx, g.cy, g.rx, g.ry, 0, 0, Math.PI * 2); octx.stroke();
+}
+
+// loop เดียวที่ตรวจหน้า + วาดกรอบตลอดเวลา (ทั้งก่อนและระหว่างลงเวลา)
+function loop(now) {
+  if (video.readyState >= 2 && now > lastTs) {
+    lastTs = now;
+    try { pose = readPose(landmarker.detectForVideo(video, now)); }
+    catch (e) { console.error(e); setMsg(`ตรวจหน้าไม่ได้: ${e.message}`, "err"); }
+  }
+  let color;
+  if (viewer.dataset.state) {   // ระหว่างลงเวลา/แสดงผล ใช้สีตามสถานะ
+    color = { go: css("--go"), wait: css("--wait"), stop: css("--stop") }[viewer.dataset.state];
+  } else {
+    const ok = pose.faces === 1 && !frameProblem(pose) && pose.dir === "front";
+    color = ok ? css("--go") : pose.faces ? css("--wait") : "rgba(255,255,255,0.85)";
+  }
+  drawGuide(color);
+  requestAnimationFrame(loop);
+}
+
+function setMsg(text, cls = "") { msg.textContent = text; msg.className = cls; }
+
+async function init() {
+  try {
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    landmarker = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate: "CPU",
+      },
+      runningMode: "VIDEO", numFaces: 2, outputFaceBlendshapes: true,
+      minFaceDetectionConfidence: 0.3, minFacePresenceConfidence: 0.3, minTrackingConfidence: 0.3,
+    });
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    viewer.style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`;
+    overlay.width = video.videoWidth; overlay.height = video.videoHeight;
+    startBtn.disabled = false;
+    requestAnimationFrame(loop);
+  } catch (e) {
+    setMsg("เปิดกล้องไม่ได้: อนุญาตการใช้กล้องในเบราว์เซอร์แล้วโหลดหน้าใหม่", "err");
+    console.error(e);
+  }
+}
+
+// ---------- ตรวจท่าในเครื่อง (ใช้นำทางผู้ใช้เท่านั้น server จะตรวจซ้ำเอง)
+function readPose(res) {
+  if (!res.faceLandmarks?.length) return { faces: 0 };
+  const lm = res.faceLandmarks[0];
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (const q of lm) { x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y); }
+  const a = lm[234].x, b = lm[454].x;
+  const left = Math.min(a, b), right = Math.max(a, b);
+  const ratio = (lm[1].x - left) / (right - left);   // ภาพดิบ (ไม่ mirror)
+  const bs = Object.fromEntries(res.faceBlendshapes[0].categories.map(c => [c.categoryName, c.score]));
+  const blink = Math.min(bs.eyeBlinkLeft ?? 0, bs.eyeBlinkRight ?? 0);
+  // ผู้ใช้หันไปทางซ้ายของตัวเอง -> จมูกเลื่อนไปทางขวาของภาพดิบ
+  const dir = ratio > 0.68 ? "left" : ratio < 0.32 ? "right" : (ratio > 0.42 && ratio < 0.58 ? "front" : "between");
+  return { faces: res.faceLandmarks.length, dir, blink, box: [x0, y0, x1, y1] };
+}
+
+function renderSteps(steps, idx) {
+  stepsEl.innerHTML = steps.map((s, i) =>
+    `<li class="${i < idx ? "done" : i === idx ? "active" : ""}">${i + 1}. ${LABEL[s]}</li>`).join("");
+}
+
+function grabFrame() {
+  const w = 480, h = Math.round(w * video.videoHeight / video.videoWidth);
+  canvas.width = w; canvas.height = h;
+  canvas.getContext("2d").drawImage(video, 0, 0, w, h);
+  return new Promise(r => canvas.toBlob(r, "image/jpeg", 0.8));
+}
+
+async function runChallenge() {
+  const employeeId = empEl.value.trim();
+  if (!employeeId) { setMsg("กรอกรหัสพนักงานก่อน", "err"); empEl.focus(); return; }
+  setMsg(""); startBtn.disabled = true; running = true;
+
+  let ch;
+  try {
+    const r = await fetch(`${API}/api/challenge`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ employee_id: employeeId }),
+    });
+    if (!r.ok) throw new Error(r.status === 404 ? "ไม่พบข้อมูลใบหน้าของรหัสนี้ ติดต่อ HR เพื่อลงทะเบียน" : `ขอ challenge ไม่สำเร็จ (${r.status})`);
+    ch = await r.json();
+  } catch (e) { setMsg(e.message, "err"); startBtn.disabled = false; running = false; return; }
+
+  const frames = [];
+  const deadline = performance.now() + (ch.expires_in - 6) * 1000;
+  let idx = -1, frontSince = 0, sawClosed = false, finishedAt = 0, lastCap = 0;
+  const frontOnly = ch.steps.length === 0;
+  if (frontOnly) stepsEl.innerHTML = ""; else renderSteps(ch.steps, 0);
+  promptEl.textContent = "มองตรงที่กล้อง";
+  viewer.dataset.state = "wait";
+
+  await new Promise((resolve) => {
+    const tick = async (now) => {
+      if (!running) return resolve();
+      const p = pose;
+
+      // ---------- โหมดหน้าตรงอย่างเดียว
+      if (frontOnly) {
+        const fp = p.faces === 1 ? frameProblem(p) : "";
+        const good = p.faces === 1 && !fp && p.dir === "front" && p.blink < 0.5;
+        viewer.dataset.state = good ? "go" : p.faces === 1 ? "wait" : "stop";
+        promptEl.textContent = p.faces > 1 ? "ให้มีใบหน้าเดียวในกล้อง"
+          : p.faces === 0 ? "วางหน้าให้อยู่ในกรอบ" : fp || (good ? "ค้างไว้" : "มองตรงที่กล้อง");
+        if (good && now - lastCap >= CAPTURE_MS) {
+          lastCap = now;
+          const slot = frames.length;
+          frames.push(null);
+          grabFrame().then(b => { frames[slot] = b; });
+        }
+        if (frames.length >= FRONT_FRAMES || now > deadline) return resolve();
+        return requestAnimationFrame(tick);
+      }
+
+      // เก็บเฟรมตามรอบ + เก็บเพิ่มทันทีตอนหลับตา/หันหน้า เพื่อให้ server เห็นจังหวะนั้นจริง
+      const keyMoment = p.faces === 1 && (p.blink > 0.4 || p.dir === "left" || p.dir === "right");
+      const gap = keyMoment ? 60 : CAPTURE_MS;
+      if (now - lastCap >= gap && frames.length < MAX_FRAMES) {
+        lastCap = now;
+        const slot = frames.length;
+        frames.push(null);                       // จองลำดับไว้ กันเฟรมสลับที่
+        grabFrame().then(b => { frames[slot] = b; });
+      }
+
+      if (p.faces !== 1) {
+        viewer.dataset.state = "stop";
+        promptEl.textContent = p.faces > 1 ? "ให้มีใบหน้าเดียวในกล้อง" : "ไม่พบใบหน้า";
+      } else if (idx === -1) {
+        viewer.dataset.state = "wait";
+        const fp = frameProblem(p);
+        if (fp) promptEl.textContent = fp;
+        if (p.dir === "front" && !fp) { frontSince ||= now; if (now - frontSince > 900) idx = 0; }
+        else frontSince = 0;
+        if (idx === 0) promptEl.textContent = LABEL[ch.steps[0]];
+      } else if (idx < ch.steps.length) {
+        viewer.dataset.state = "go";
+        const step = ch.steps[idx];
+        let ok = false;
+        if (step === "blink") {
+          if (p.blink > 0.5) sawClosed = true;
+          else if (sawClosed && p.blink < 0.25) ok = true;
+        } else if (step === "turn_left") ok = p.dir === "left";
+        else if (step === "turn_right") ok = p.dir === "right";
+        if (ok) {
+          idx++; sawClosed = false;
+          renderSteps(ch.steps, idx);
+          promptEl.textContent = idx < ch.steps.length ? LABEL[ch.steps[idx]] : "มองตรงอีกครั้ง";
+          if (idx === ch.steps.length) finishedAt = now;
+        }
+      } else if (now - finishedAt > 700) {
+        return resolve();   // จบครบทุกท่า + หน้าตรงท้ายอีกนิด
+      }
+
+      if (now > deadline || frames.length >= MAX_FRAMES) return resolve();
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+
+  running = false;
+  viewer.dataset.state = "wait";
+  promptEl.textContent = "กำลังตรวจสอบ";
+  await new Promise(r => setTimeout(r, 150));   // รอเฟรมสุดท้าย encode เสร็จ
+
+  const fd = new FormData();
+  fd.append("challenge_id", ch.challenge_id);
+  fd.append("employee_id", employeeId);
+  frames.filter(Boolean).forEach((b, i) => fd.append("frames", b, `f${String(i).padStart(3, "0")}.jpg`));
+
+  try {
+    const r = await fetch(`${API}/api/verify`, { method: "POST", body: fd });
+    const data = await r.json();
+    if (data.debug) console.log("verify debug", data.debug);
+    if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : "ตรวจสอบไม่สำเร็จ");
+    if (data.passed) {
+      viewer.dataset.state = "go";
+      promptEl.textContent = "ลงเวลาแล้ว";
+      setMsg(`บันทึกเวลา ${new Date().toLocaleTimeString("th-TH")}`, "ok");
+    } else {
+      viewer.dataset.state = "stop";
+      promptEl.textContent = "ลงเวลาไม่สำเร็จ";
+      const missing = data.reason?.startsWith("step_not_completed") ? data.reason.split(":")[1] : null;
+      const step = missing ? `server ไม่เห็นท่า "${LABEL[missing] || missing}" ลองทำให้ชัดขึ้นอีกนิด` : null;
+      setMsg(step || REASON[data.reason] || "ลองใหม่อีกครั้ง", "err");
+    }
+  } catch (e) {
+    viewer.dataset.state = "stop";
+    promptEl.textContent = "ลงเวลาไม่สำเร็จ";
+    setMsg(e.message, "err");
+  }
+  startBtn.disabled = false;
+  setTimeout(() => { if (!running) delete viewer.dataset.state; }, 2500);
+}
+
+startBtn.addEventListener("click", runChallenge);
+empEl.addEventListener("keydown", (e) => { if (e.key === "Enter" && !startBtn.disabled) runChallenge(); });
+init();
+</script>
+</body>
+</html>
