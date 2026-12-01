@@ -5,8 +5,10 @@ stages:
 variables:
   IMAGE_NAME: "sitgps-face-id"
   CONTAINER_NAME: "sitgps-face-id"
-  APP_PORT: "8000"                  # port บนเครื่องปลายทาง (ใน container คือ 8000)
-  APP_DIR: "/opt/sitgps-face-id"    # โฟลเดอร์บนเครื่องปลายทาง: .env, data/, models/, certs/
+  APP_PORT: "8132"                  # port บนเครื่องปลายทาง (ใน container คือ 8000)
+  # โฟลเดอร์บนเครื่องปลายทาง (.env, data/, models/, certs/)
+  # ว่าง = ใช้ $HOME/sitgps-face-id ของ DEPLOY_USER อัตโนมัติ (ไม่ต้องใช้ sudo)
+  APP_DIR: ""
   # API version ของ Docker daemon บนเครื่องปลายทาง (Engine 24 = 1.43)
   REMOTE_DOCKER_API: "1.43"
 
@@ -43,6 +45,11 @@ deploy-face-id:
       # SSH Login & Check Docker
       echo "Checking remote Docker..."
       $SSH "$REMOTE" "$RDOCKER version"
+
+      # หาโฟลเดอร์ใน home ของ DEPLOY_USER บนเครื่องปลายทาง
+      if [ -z "$APP_DIR" ]; then
+        APP_DIR="$($SSH "$REMOTE" 'echo $HOME')/sitgps-face-id"
+      fi
 
       # เครื่องปลายทางต้องมี .env (FACE_ENC_KEY) ที่วางไว้เอง ห้ามอยู่ใน git
       echo "Checking $APP_DIR ..."
