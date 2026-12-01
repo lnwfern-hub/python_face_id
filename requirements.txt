@@ -4,5 +4,6 @@ python-multipart==0.0.20
 numpy<2
 opencv-python-headless==4.10.0.84
 insightface==0.7.3
-onnxruntime-gpu==1.20.1   # ถ้าไม่มี GPU ให้เปลี่ยนเป็น onnxruntime==1.20.1
+onnxruntime==1.20.1
 cryptography==44.0.0
+python-dotenv==1.0.1
