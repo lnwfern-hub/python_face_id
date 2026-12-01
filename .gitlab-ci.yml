@@ -6,7 +6,7 @@ variables:
   IMAGE_NAME: "sitgps-face-id"
   CONTAINER_NAME: "sitgps-face-id"
   APP_PORT: "8132"                  # port บนเครื่องปลายทาง (ใน container คือ 8000)
-  # โฟลเดอร์บนเครื่องปลายทาง (.env, data/, models/, certs/)
+  # โฟลเดอร์บนเครื่องปลายทาง (.env, data/, models/)
   # ว่าง = ใช้ $HOME/sitgps-face-id ของ DEPLOY_USER อัตโนมัติ (ไม่ต้องใช้ sudo)
   APP_DIR: ""
   # API version ของ Docker daemon บนเครื่องปลายทาง (Engine 24 = 1.43)
@@ -51,12 +51,21 @@ deploy-face-id:
         APP_DIR="$($SSH "$REMOTE" 'echo $HOME')/sitgps-face-id"
       fi
 
-      # เครื่องปลายทางต้องมี .env (FACE_ENC_KEY) ที่วางไว้เอง ห้ามอยู่ใน git
-      echo "Checking $APP_DIR ..."
+      # ครั้งแรก: สร้างโฟลเดอร์ + .env (สุ่ม FACE_ENC_KEY) ให้อัตโนมัติ
+      # ครั้งถัดไป: มีอยู่แล้วจะไม่แตะ (ถ้าสร้างคีย์ใหม่ทับ ข้อมูลใบหน้าเดิมจะใช้ไม่ได้)
+      echo "Preparing $APP_DIR ..."
       $SSH "$REMOTE" "
         set -e
-        mkdir -p $APP_DIR/data $APP_DIR/models $APP_DIR/certs
-        test -f $APP_DIR/.env || { echo '$APP_DIR/.env not found: create it with FACE_ENC_KEY first'; exit 1; }
+        mkdir -p $APP_DIR/data $APP_DIR/models
+        cd $APP_DIR
+        if [ ! -f .env ]; then
+          umask 077
+          KEY=\$(openssl rand -base64 32 | tr '+/' '-_')
+          printf 'FACE_ENC_KEY=%s\nLIVENESS_MODE=front\nENABLE_DEBUG=0\n' \"\$KEY\" > .env
+          echo '>>> created .env with a NEW FACE_ENC_KEY -> back up $APP_DIR/.env now'
+        else
+          echo '.env exists, keep it'
+        fi
       "
 
       # Transfer Docker Image (ใหญ่ราว 1-1.5 GB เพราะมี model InsightFace อยู่ใน image)
@@ -75,11 +84,8 @@ deploy-face-id:
           -e DB_PATH=/app/data/hrms_face.db \
           -e SNAPSHOT_DIR=/app/data/snapshots \
           -e ANTISPOOF_MODEL=/app/models/minifasnet.onnx \
-          -e SSL_CERTFILE=/app/certs/cert.pem \
-          -e SSL_KEYFILE=/app/certs/key.pem \
           -v $APP_DIR/data:/app/data \
           -v $APP_DIR/models:/app/models \
-          -v $APP_DIR/certs:/app/certs:ro \
           $IMAGE
         $RDOCKER image prune -f
         sleep 15
